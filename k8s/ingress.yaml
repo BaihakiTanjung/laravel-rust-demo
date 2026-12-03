@@ -1,0 +1,35 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lab-ingress
+  namespace: test-lab
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  tls:
+    - hosts: [laravel-demo.103.77.78.114.sslip.io]
+      secretName: laravel-demo-tls
+    - hosts: [rust-demo.103.77.78.114.sslip.io]
+      secretName: rust-demo-tls
+  rules:
+    - host: laravel-demo.103.77.78.114.sslip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: laravel
+                port:
+                  number: 80
+    - host: rust-demo.103.77.78.114.sslip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: rust
+                port:
+                  number: 80

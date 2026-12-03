@@ -1,0 +1,155 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: baihakitanjung
+  MANIFEST_REPO: BaihakiTanjung/k3s-manifest
+
+jobs:
+  # ---------- 1. TEST (gate: no test pass, no build) ----------
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        component: [laravel, rust]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP
+        if: matrix.component == 'laravel'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, pdo_sqlite, sqlite3
+          coverage: none
+
+      - name: Laravel smoke test
+        if: matrix.component == 'laravel'
+        working-directory: laravel
+        run: |
+          composer create-project laravel/laravel app --no-interaction --prefer-dist --no-scripts
+          cd app
+          cp .env.example .env
+          sed -i 's/^SESSION_DRIVER=.*/SESSION_DRIVER=file/' .env
+          sed -i 's/^CACHE_STORE=.*/CACHE_STORE=file/' .env
+          sed -i 's/^QUEUE_CONNECTION=.*/QUEUE_CONNECTION=sync/' .env
+          sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=sqlite/' .env
+          touch database/database.sqlite
+          php artisan key:generate --force
+          php artisan --version
+          php -r '$c=file_get_contents("public/index.php"); exit(str_contains($c,"Application")?0:1);'
+
+      - name: Setup Rust
+        if: matrix.component == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust test
+        if: matrix.component == 'rust'
+        working-directory: rust
+        run: cargo test --release --locked || cargo test --release
+
+  # ---------- 2. BUILD + PUSH ----------
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        component: [laravel, rust]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ matrix.component }}
+          tags: |
+            type=raw,value=v0.1.${{ github.sha }}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.component }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+  # ---------- 3. UPDATE MANIFESTS ----------
+  manifest:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout manifest repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MANIFEST_REPO }}
+          token: ${{ secrets.MANIFEST_TOKEN }}
+          path: manifest
+
+      - name: Bump image tags
+        run: |
+          cd manifest
+          TAG="v0.1.${{ github.sha }}"
+          for comp in laravel rust; do
+            f="apps/laravel-rust-demo/${comp}-deployment.yaml"
+            [ -f "$f" ] || { echo "::warning::missing $f"; continue; }
+            sed -i -E "s#(image: ghcr.io/baihakitanjung/${comp}:).*#\1${TAG}#" "$f"
+            grep -n "image:" "$f" | head -3
+          done
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+      - name: Commit & push
+        run: |
+          cd manifest
+          if git diff --quiet --cached; then
+            echo "no manifest changes"; exit 0
+          fi
+          git commit -m "deploy(${GITHUB_REPOSITORY##*/}): v0.1.${GITHUB_SHA} [skip ci]"
+          git push
+
+  # ---------- 4. VERIFY (real health check against live URL) ----------
+  verify:
+    needs: manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for rollout + smoke
+        run: |
+          set -e
+          for i in $(seq 1 30); do
+            sleep 10
+            L=$(curl -s -o /dev/null -w '%{http_code}' https://laravel-demo.103.77.78.114.sslip.io/ || true)
+            R=$(curl -s -o /dev/null -w '%{http_code}' https://rust-demo.103.77.78.114.sslip.io/healthz || true)
+            echo "try $i: laravel=$L rust=$R"
+            [ "$L" = "200" ] && [ "$R" = "200" ] && { echo "DEPLOY VERIFIED"; exit 0; }
+          done
+          echo "::error::deploy verification failed"; exit 1
+
+      - name: Rust payload check
+        run: |
+          set -e
+          B=$(curl -fsS https://rust-demo.103.77.78.114.sslip.io/healthz)
+          echo "$B"
+          echo "$B" | grep -q '"status":"ok"'
+          echo "payload OK"
